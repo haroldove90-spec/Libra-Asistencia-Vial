@@ -1,0 +1,12 @@
+{
+  "name": "Libra Asistencia Víal",
+  "description": "Plataforma integral de asistencia vial en tiempo real con despacho tipo DiDi para clientes, libradores, grúas, ambulancias, abogados y administradores.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
