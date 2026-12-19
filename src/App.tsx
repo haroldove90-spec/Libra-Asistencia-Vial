@@ -1,7 +1,8 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useState} from 'react';
 import {APIProvider} from '@vis.gl/react-google-maps';
 import {AppRole, ProviderType} from './types/libra';
 import {LibraProvider, useLibra} from './services/LibraContext';
+import {ErrorBoundary} from './components/ErrorBoundary';
 import {SplashScreen} from './components/SplashScreen';
 import {RoleSelector} from './components/RoleSelector';
 import {AppShell, NavItem} from './components/AppShell';
@@ -25,6 +26,10 @@ const LibraWorkspace: React.FC = () => {
   const [showSplash, setShowSplash] = useState(true);
   const [activeRole, setActiveRole] = useState<AppRole | null>(null);
   const [activeTab, setActiveTab] = useState<string>('mapa');
+
+  const handleSplashFinish = useCallback(() => {
+    setShowSplash(false);
+  }, []);
 
   const handleSelectRole = (role: AppRole) => {
     setActiveRole(role);
@@ -60,35 +65,34 @@ const LibraWorkspace: React.FC = () => {
     );
   }, [activeRole, getProviderForRole, services]);
 
-  if (showSplash) {
-    return <SplashScreen onFinish={() => setShowSplash(false)} />;
-  }
-
-  if (!activeRole) {
-    return <RoleSelector onSelectRole={handleSelectRole} />;
-  }
-
   return (
-    <AppShell
-      role={activeRole}
-      navItems={navItems}
-      activeTab={activeTab}
-      onSelectTab={setActiveTab}
-      onLogout={handleLogout}
-      onSwitchRole={handleSelectRole}
-    >
-      {activeRole === 'admin' && <AdminModule activeTab={activeTab} />}
-      {activeRole === 'client' && (
-        <ClientModule activeTab={activeTab} onSelectTab={setActiveTab} />
-      )}
-      {activeRole !== 'admin' && activeRole !== 'client' && (
-        <ProviderModule
-          role={activeRole as ProviderType}
+    <>
+      {showSplash && <SplashScreen onFinish={handleSplashFinish} />}
+      {!activeRole ? (
+        <RoleSelector onSelectRole={handleSelectRole} />
+      ) : (
+        <AppShell
+          role={activeRole}
+          navItems={navItems}
           activeTab={activeTab}
           onSelectTab={setActiveTab}
-        />
+          onLogout={handleLogout}
+          onSwitchRole={handleSelectRole}
+        >
+          {activeRole === 'admin' && <AdminModule activeTab={activeTab} />}
+          {activeRole === 'client' && (
+            <ClientModule activeTab={activeTab} onSelectTab={setActiveTab} />
+          )}
+          {activeRole !== 'admin' && activeRole !== 'client' && (
+            <ProviderModule
+              role={activeRole as ProviderType}
+              activeTab={activeTab}
+              onSelectTab={setActiveTab}
+            />
+          )}
+        </AppShell>
       )}
-    </AppShell>
+    </>
   );
 };
 
@@ -103,27 +107,29 @@ export default function App() {
   }, []);
 
   const appContent = (
-    <LibraProvider>
-      {quotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-          <span>
-            Google Maps Platform quota reached. If you are the app owner, visit{' '}
-            <a
-              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
-            >
-              maps developer site
-            </a>{' '}
-            for instructions to update your account.
-          </span>
-        </div>
-      )}
-      <LibraWorkspace />
-      <NotificationCenter />
-      <OfflineIndicator />
-    </LibraProvider>
+    <ErrorBoundary>
+      <LibraProvider>
+        {quotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
+        <LibraWorkspace />
+        <NotificationCenter />
+        <OfflineIndicator />
+      </LibraProvider>
+    </ErrorBoundary>
   );
 
   if (!mapsApiKey) {

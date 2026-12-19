@@ -38,7 +38,7 @@ export const AppShell: React.FC<AppShellProps> = ({
 }) => {
   const {soundEnabled, setSoundEnabled, pushNotification} = useLibra();
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [logoSrc, setLogoSrc] = useState('https://appdesignproyectos.com/libralogo.png');
+  const [logoSrc, setLogoSrc] = useState('/libralogo.png');
 
   const handleToggleSound = async () => {
     const next = !soundEnabled;
@@ -61,7 +61,7 @@ export const AppShell: React.FC<AppShellProps> = ({
           {/* Unencapsulated Logo */}
           <img
             src={logoSrc}
-            onError={() => setLogoSrc('/libralogo.png')}
+            onError={() => setLogoSrc('https://appdesignproyectos.com/libralogo.png')}
             referrerPolicy="no-referrer"
             alt="Libra Asistencia Víal"
             className="h-8 sm:h-9 w-auto object-contain shrink-0 select-none"

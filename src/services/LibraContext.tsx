@@ -26,6 +26,18 @@ import {
 } from '../types/libra';
 import {calcDistanceKm, estimateEtaMin, stepTowards} from '../utils/geo';
 import {playNotificationSound, triggerSystemNotification} from '../utils/sound';
+import {
+  mapClientProfileFromDb,
+  mapClientProfileToDb,
+  mapServiceFromDb,
+  mapServiceToDb,
+  mapTariffFromDb,
+  mapTariffToDb,
+  mapUserFromDb,
+  mapUserToDb,
+  supabase,
+  SUPABASE_TABLES,
+} from './supabaseConfig';
 
 const STORAGE_KEY = 'libra_asistencia_vial_state_v1';
 const SYNC_CHANNEL = 'libra-asistencia-vial-realtime';
@@ -451,16 +463,174 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     }
   }, []);
 
+  const syncDiffToSupabase = useCallback((prev: PersistedState, next: PersistedState) => {
+    if (!supabase) return;
+
+    const changedUsers = next.users.filter((u) => {
+      const old = prev.users.find((p) => p.id === u.id);
+      return !old || JSON.stringify(old) !== JSON.stringify(u);
+    });
+    if (changedUsers.length > 0) {
+      supabase
+        .from(SUPABASE_TABLES.users)
+        .upsert(changedUsers.map(mapUserToDb), {onConflict: 'id'})
+        .then(() => {});
+    }
+
+    const changedTariffs = next.tariffs.filter((t) => {
+      const old = prev.tariffs.find((p) => p.serviceType === t.serviceType);
+      return !old || JSON.stringify(old) !== JSON.stringify(t);
+    });
+    if (changedTariffs.length > 0) {
+      supabase
+        .from(SUPABASE_TABLES.tariffs)
+        .upsert(changedTariffs.map(mapTariffToDb), {onConflict: 'service_type'})
+        .then(() => {});
+    }
+
+    const changedServices = next.services.filter((s) => {
+      const old = prev.services.find((p) => p.id === s.id);
+      return !old || JSON.stringify(old) !== JSON.stringify(s);
+    });
+    if (changedServices.length > 0) {
+      supabase
+        .from(SUPABASE_TABLES.services)
+        .upsert(changedServices.map(mapServiceToDb), {onConflict: 'id'})
+        .then(() => {});
+    }
+
+    if (JSON.stringify(prev.clientProfile) !== JSON.stringify(next.clientProfile)) {
+      supabase
+        .from(SUPABASE_TABLES.clientProfiles)
+        .upsert(mapClientProfileToDb(next.clientProfile), {onConflict: 'id'})
+        .then(() => {});
+    }
+  }, []);
+
   const updateState = useCallback(
     (updater: (prev: PersistedState) => PersistedState) => {
       setState((prev) => {
         const next = updater(prev);
         persistAndBroadcast(next);
+        syncDiffToSupabase(prev, next);
         return next;
       });
     },
-    [persistAndBroadcast]
+    [persistAndBroadcast, syncDiffToSupabase]
   );
+
+  // Supabase initial hydration & Realtime sync across devices
+  useEffect(() => {
+    const client = supabase;
+    if (!client) return;
+    let active = true;
+
+    const hydrateFromSupabase = async () => {
+      try {
+        const [usersRes, tariffsRes, servicesRes, profileRes] = await Promise.all([
+          client.from(SUPABASE_TABLES.users).select('*').order('created_at', {ascending: false}),
+          client.from(SUPABASE_TABLES.tariffs).select('*'),
+          client.from(SUPABASE_TABLES.services).select('*').order('created_at', {ascending: false}),
+          client.from(SUPABASE_TABLES.clientProfiles).select('*').limit(1),
+        ]);
+
+        if (!active) return;
+
+        setState((prev) => {
+          const next: PersistedState = {
+            users:
+              !usersRes.error && usersRes.data && usersRes.data.length > 0
+                ? usersRes.data.map((r) => mapUserFromDb(r as Record<string, unknown>))
+                : prev.users,
+            tariffs:
+              !tariffsRes.error && tariffsRes.data && tariffsRes.data.length > 0
+                ? tariffsRes.data.map((r) => mapTariffFromDb(r as Record<string, unknown>))
+                : prev.tariffs,
+            services:
+              !servicesRes.error && servicesRes.data && servicesRes.data.length > 0
+                ? servicesRes.data.map((r) => mapServiceFromDb(r as Record<string, unknown>))
+                : prev.services,
+            clientProfile:
+              !profileRes.error && profileRes.data && profileRes.data.length > 0
+                ? mapClientProfileFromDb(profileRes.data[0] as Record<string, unknown>)
+                : prev.clientProfile,
+          };
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+          } catch {
+            // Ignore
+          }
+          return next;
+        });
+      } catch {
+        // Keep local fallback smoothly until SQL schema is executed in Supabase
+      }
+    };
+
+    hydrateFromSupabase();
+
+    const realtimeChannel = client
+      .channel('libra-realtime-sync')
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: SUPABASE_TABLES.services},
+        (payload) => {
+          if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
+          const incoming = mapServiceFromDb(payload.new as Record<string, unknown>);
+          setState((prev) => {
+            const exists = prev.services.some((s) => s.id === incoming.id);
+            const nextServices = exists
+              ? prev.services.map((s) => (s.id === incoming.id ? incoming : s))
+              : [incoming, ...prev.services];
+            return {...prev, services: nextServices};
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: SUPABASE_TABLES.users},
+        (payload) => {
+          if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
+          const incoming = mapUserFromDb(payload.new as Record<string, unknown>);
+          setState((prev) => {
+            const exists = prev.users.some((u) => u.id === incoming.id);
+            const nextUsers = exists
+              ? prev.users.map((u) => (u.id === incoming.id ? incoming : u))
+              : [incoming, ...prev.users];
+            return {...prev, users: nextUsers};
+          });
+        }
+      )
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: SUPABASE_TABLES.tariffs},
+        (payload) => {
+          if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
+          const incoming = mapTariffFromDb(payload.new as Record<string, unknown>);
+          setState((prev) => ({
+            ...prev,
+            tariffs: prev.tariffs.map((t) =>
+              t.serviceType === incoming.serviceType ? incoming : t
+            ),
+          }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        {event: '*', schema: 'public', table: SUPABASE_TABLES.clientProfiles},
+        (payload) => {
+          if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
+          const incoming = mapClientProfileFromDb(payload.new as Record<string, unknown>);
+          setState((prev) => ({...prev, clientProfile: incoming}));
+        }
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      client.removeChannel(realtimeChannel);
+    };
+  }, []);
 
   // Real-time cross-tab synchronization via BroadcastChannel
   useEffect(() => {

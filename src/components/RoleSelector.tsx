@@ -27,7 +27,7 @@ const ROLE_CARDS: Array<{
 ];
 
 export const RoleSelector: React.FC<RoleSelectorProps> = ({onSelectRole}) => {
-  const [logoSrc, setLogoSrc] = useState('https://appdesignproyectos.com/libralogo.png');
+  const [logoSrc, setLogoSrc] = useState('/libralogo.png');
 
   return (
     <main className="min-h-screen w-full bg-[#F8FAFC] flex flex-col items-center justify-center px-4 py-8 sm:px-8 lg:px-12">
@@ -35,8 +35,9 @@ export const RoleSelector: React.FC<RoleSelectorProps> = ({onSelectRole}) => {
         {/* Unencapsulated institutional logo */}
         <img
           src={logoSrc}
-          onError={() => setLogoSrc('/libralogo.png')}
+          onError={() => setLogoSrc('https://appdesignproyectos.com/libralogo.png')}
           referrerPolicy="no-referrer"
+          loading="eager"
           alt="Libra Asistencia Víal"
           className="h-20 sm:h-24 md:h-28 w-auto object-contain mb-10 sm:mb-12 select-none"
         />
