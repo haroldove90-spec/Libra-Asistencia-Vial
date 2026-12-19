@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import {AppRole, DictamenData, SERVICE_LABELS, ServiceRequest} from '../types/libra';
 import {useLibra} from '../services/LibraContext';
+import {uploadEvidenceToStorage} from '../services/supabaseConfig';
 import {buildDefaultDictamen, downloadDictamenPDF} from '../utils/pdfDictamen';
 import {formatCoords, formatDateTimeMX} from '../utils/geo';
 
@@ -22,6 +23,56 @@ interface EvidenceDictamenPanelProps {
   actorRole: AppRole;
   actorName: string;
   canEditDictamen: boolean;
+}
+
+async function compressPhotoToBlob(source: HTMLImageElement | HTMLVideoElement, maxDim = 1280): Promise<Blob> {
+  const srcWidth = source instanceof HTMLVideoElement ? source.videoWidth || 960 : source.naturalWidth || 960;
+  const srcHeight = source instanceof HTMLVideoElement ? source.videoHeight || 640 : source.naturalHeight || 640;
+  const scale = Math.min(1, maxDim / Math.max(srcWidth, srcHeight));
+  const width = Math.max(1, Math.round(srcWidth * scale));
+  const height = Math.max(1, Math.round(srcHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvas no disponible');
+  }
+  ctx.drawImage(source, 0, 0, width, height);
+
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob) resolve(blob);
+        else reject(new Error('No se pudo comprimir la fotografía'));
+      },
+      'image/jpeg',
+      0.78
+    );
+  });
+}
+
+async function compressImageFile(file: File): Promise<Blob> {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = async () => {
+      try {
+        const compressed = await compressPhotoToBlob(img, 1280);
+        resolve(compressed);
+      } catch {
+        resolve(file);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      resolve(file);
+    };
+    img.src = objectUrl;
+  });
 }
 
 export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
@@ -36,12 +87,14 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
   const [cameraOpen, setCameraOpen] = useState(false);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [uploadingEvidence, setUploadingEvidence] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
   // Audio recorder state
   const [recordingAudio, setRecordingAudio] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
+  const recordSecondsRef = useRef(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -101,49 +154,89 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
     }
   };
 
-  const handleCapturePhoto = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    const canvas = document.createElement('canvas');
-    canvas.width = video.videoWidth || 960;
-    canvas.height = video.videoHeight || 640;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-
-    addEvidence(service.id, {
-      type: 'photo',
-      title: `Fotografía del siniestro #${service.evidence.filter((e) => e.type === 'photo').length + 1}`,
-      dataUrl,
-      mimeType: 'image/jpeg',
-      capturedByRole: actorRole,
-      capturedByName: actorName,
-    });
-    stopCamera();
+  const persistEvidenceBlob = async (
+    blob: Blob,
+    kind: 'photo' | 'video' | 'audio',
+    title: string,
+    mimeType: string,
+    extension: string
+  ) => {
+    setUploadingEvidence(true);
+    setCameraError(null);
+    try {
+      const uploaded = await uploadEvidenceToStorage(service.id, blob, kind, extension);
+      if (!uploaded.storedInCloud && blob.size > 3.5 * 1024 * 1024) {
+        setCameraError(
+          'El archivo supera 3.5 MB y el bucket libra-evidences en Supabase Storage aún no está activo. Ejecuta el SQL de Storage o sube un clip más corto.'
+        );
+        return;
+      }
+      addEvidence(service.id, {
+        type: kind,
+        title,
+        dataUrl: uploaded.url,
+        mimeType,
+        capturedByRole: actorRole,
+        capturedByName: actorName,
+      });
+      if (uploaded.storedInCloud) {
+        setPermissionNotice('Evidencia subida y respaldada en Supabase Storage.');
+      }
+    } catch {
+      setCameraError('No se pudo procesar ni guardar la evidencia. Intenta de nuevo.');
+    } finally {
+      setUploadingEvidence(false);
+    }
   };
 
-  const handleFileUpload = (
+  const handleCapturePhoto = async () => {
+    const video = videoRef.current;
+    if (!video) return;
+    try {
+      const blob = await compressPhotoToBlob(video, 1280);
+      stopCamera();
+      await persistEvidenceBlob(
+        blob,
+        'photo',
+        `Fotografía del siniestro #${service.evidence.filter((e) => e.type === 'photo').length + 1}`,
+        'image/jpeg',
+        'jpg'
+      );
+    } catch {
+      setCameraError('No se pudo capturar la fotografía.');
+    }
+  };
+
+  const handleFileUpload = async (
     e: React.ChangeEvent<HTMLInputElement>,
     kind: 'photo' | 'video' | 'audio'
   ) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) return;
-      addEvidence(service.id, {
-        type: kind,
-        title: file.name || `Evidencia ${kind}`,
-        dataUrl,
-        mimeType: file.type || (kind === 'photo' ? 'image/jpeg' : kind === 'video' ? 'video/mp4' : 'audio/webm'),
-        capturedByRole: actorRole,
-        capturedByName: actorName,
-      });
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+
+    const extFromName = file.name.includes('.') ? file.name.split('.').pop() || '' : '';
+    if (kind === 'photo') {
+      const compressed = await compressImageFile(file);
+      await persistEvidenceBlob(
+        compressed,
+        'photo',
+        file.name || `Fotografía #${service.evidence.filter((ev) => ev.type === 'photo').length + 1}`,
+        'image/jpeg',
+        'jpg'
+      );
+      return;
+    }
+
+    const fallbackExt = kind === 'video' ? 'mp4' : 'webm';
+    const fallbackMime = kind === 'video' ? 'video/mp4' : 'audio/webm';
+    await persistEvidenceBlob(
+      file,
+      kind,
+      file.name || `Evidencia ${kind}`,
+      file.type || fallbackMime,
+      extFromName || fallbackExt
+    );
   };
 
   const toggleAudioRecording = async () => {
@@ -171,6 +264,7 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
       setPermissionNotice('Permiso de micrófono concedido.');
       const recorder = new MediaRecorder(stream);
       audioChunksRef.current = [];
+      recordSecondsRef.current = 0;
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
@@ -178,23 +272,19 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
 
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(audioChunksRef.current, {type: 'audio/webm'});
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-          if (dataUrl) {
-            addEvidence(service.id, {
-              type: 'audio',
-              title: `Declaración de voz (${recordSeconds}s)`,
-              dataUrl,
-              mimeType: 'audio/webm',
-              capturedByRole: actorRole,
-              capturedByName: actorName,
-            });
-          }
-        };
-        reader.readAsDataURL(blob);
+        const elapsedSeconds = Math.max(1, recordSecondsRef.current);
+        const mimeType = recorder.mimeType || 'audio/webm';
+        const ext = mimeType.includes('mp4') ? 'm4a' : mimeType.includes('ogg') ? 'ogg' : 'webm';
+        const blob = new Blob(audioChunksRef.current, {type: mimeType});
+        recordSecondsRef.current = 0;
         setRecordSeconds(0);
+        void persistEvidenceBlob(
+          blob,
+          'audio',
+          `Declaración de voz (${elapsedSeconds}s)`,
+          mimeType,
+          ext
+        );
       };
 
       recorder.start();
@@ -202,7 +292,8 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
       setRecordingAudio(true);
       setRecordSeconds(0);
       timerRef.current = window.setInterval(() => {
-        setRecordSeconds((s) => s + 1);
+        recordSecondsRef.current += 1;
+        setRecordSeconds(recordSecondsRef.current);
       }, 1000);
     } catch {
       setCameraError('Permiso de micrófono denegado. Habilítalo en tu navegador para grabar audio.');
@@ -287,6 +378,11 @@ export const EvidenceDictamenPanel: React.FC<EvidenceDictamenPanelProps> = ({
           </button>
         </div>
 
+        {uploadingEvidence && (
+          <p className="text-xs font-semibold text-[#004B9A] bg-[#0088DC]/10 border border-[#0088DC]/30 rounded-xl px-3.5 py-2">
+            Comprimiendo y subiendo evidencia al expediente...
+          </p>
+        )}
         {permissionNotice && (
           <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3.5 py-2">
             {permissionNotice}

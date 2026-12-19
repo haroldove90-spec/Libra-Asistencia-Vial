@@ -55,7 +55,9 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
   const {
     services,
     soundEnabled,
+    getProvidersForRole,
     getProviderForRole,
+    selectProviderForRole,
     toggleProviderOnline,
     updateProviderLocation,
     advanceProviderTowardsActiveService,
@@ -65,6 +67,7 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
     pushNotification,
   } = useLibra();
 
+  const providersForRole = getProvidersForRole(role);
   const provider = getProviderForRole(role);
   const [autoAdvanceRoute, setAutoAdvanceRoute] = useState(true);
   const [backgroundGpsActive, setBackgroundGpsActive] = useState(false);
@@ -196,17 +199,8 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
     provider?.id,
   ]);
 
-  if (!provider) {
-    return (
-      <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center">
-        <p className="text-sm font-bold text-black">
-          No se encontró un perfil activo para el rol {ROLE_LABELS[role]}.
-        </p>
-      </div>
-    );
-  }
-
   const mapMarkers: MapMarkerItem[] = useMemo(() => {
+    if (!provider) return [];
     const list: MapMarkerItem[] = [
       {
         id: provider.id,
@@ -238,6 +232,16 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
     }
     return list;
   }, [activeService, incomingRequest, provider, role]);
+
+  if (!provider) {
+    return (
+      <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center">
+        <p className="text-sm font-bold text-black">
+          No se encontró un perfil activo para el rol {ROLE_LABELS[role]}.
+        </p>
+      </div>
+    );
+  }
 
   const totalEarnings = providerHistory
     .filter((s) => s.status === 'finalizado')
@@ -274,28 +278,66 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => toggleProviderOnline(provider.id)}
-            disabled={!provider.active}
-            className={`min-h-[48px] px-5 rounded-xl inline-flex items-center justify-center gap-2 text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              !provider.active
-                ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-                : provider.online
-                  ? 'bg-black text-white hover:bg-slate-800'
-                  : 'bg-[#004B9A] text-white hover:bg-[#003b7a]'
-            }`}
-          >
-            <Power className="w-4 h-4" />
-            <span>
-              {!provider.active
-                ? 'Cuenta suspendida'
-                : provider.online
-                  ? 'Desconectarme'
-                  : 'Conectarme (Disponible)'}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {providersForRole.length > 1 && (
+              <select
+                value={provider.id}
+                onChange={(e) => selectProviderForRole(role, e.target.value)}
+                aria-label="Seleccionar unidad activa"
+                className="min-h-[48px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-bold text-black focus:border-[#0088DC] focus:outline-none"
+              >
+                {providersForRole.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.unitName || u.name} ({u.name})
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={() => toggleProviderOnline(provider.id)}
+              disabled={!provider.active}
+              className={`min-h-[48px] px-5 rounded-xl inline-flex items-center justify-center gap-2 text-sm font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                !provider.active
+                  ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                  : provider.online
+                    ? 'bg-black text-white hover:bg-slate-800'
+                    : 'bg-[#004B9A] text-white hover:bg-[#003b7a]'
+              }`}
+            >
+              <Power className="w-4 h-4" />
+              <span>
+                {!provider.active
+                  ? 'Cuenta suspendida'
+                  : provider.online
+                    ? 'Desconectarme'
+                    : 'Conectarme (Disponible)'}
+              </span>
+            </button>
+          </div>
         </div>
+
+        {/* Suspended or Offline-with-Active-Service operational notices */}
+        {!provider.active && (
+          <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs sm:text-sm font-semibold text-red-800">
+            Tu cuenta de proveedor está suspendida por Administración. No puedes recibir nuevas alertas ni transmitir ubicación hasta ser reactivado.
+          </div>
+        )}
+        {provider.active && activeService && !provider.online && (
+          <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-semibold text-amber-900">
+            <span>
+              Tienes el servicio activo {activeService.folio} asignado mientras tu unidad está desconectada. Conéctate para reanudar el rastreo GPS en vivo.
+            </span>
+            <button
+              type="button"
+              onClick={() => toggleProviderOnline(provider.id)}
+              className="min-h-[36px] px-3 rounded-lg bg-[#004B9A] text-white text-xs font-bold hover:bg-[#003b7a] cursor-pointer"
+            >
+              Activar GPS ahora
+            </button>
+          </div>
+        )}
 
         {/* Incoming Service Dispatch Alert Popup (DiDi-Style) */}
         {incomingRequest && !activeService && (
@@ -366,6 +408,7 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
           <div className="xl:col-span-8">
             <LibraMap
               center={activeService ? activeService.clientLocation : provider.location}
+              recenterKey={activeService?.id || provider.id}
               zoom={14}
               markers={mapMarkers}
               routeOrigin={activeService ? provider.location : undefined}
@@ -422,13 +465,16 @@ export const ProviderModule: React.FC<ProviderModuleProps> = ({
                           <button
                             key={status}
                             type="button"
+                            disabled={!provider.active || isCurrent}
                             onClick={() => updateServiceStatus(activeService.id, status)}
-                            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
-                              isCurrent
-                                ? 'bg-[#004B9A] text-white'
-                                : status === 'finalizado'
-                                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                                  : 'border border-slate-300 bg-white text-black hover:border-[#0088DC]'
+                            className={`min-h-[44px] px-3 rounded-xl text-xs font-bold transition-colors ${
+                              !provider.active
+                                ? 'bg-slate-100 text-slate-400 cursor-not-allowed'
+                                : isCurrent
+                                  ? 'bg-[#004B9A] text-white cursor-default'
+                                  : status === 'finalizado'
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer'
+                                    : 'border border-slate-300 bg-white text-black hover:border-[#0088DC] cursor-pointer'
                             }`}
                           >
                             {label}

@@ -40,6 +40,8 @@ export const SUPABASE_TABLES = {
   services: 'libra_services',
 } as const;
 
+export const SUPABASE_STORAGE_BUCKET = 'libra-evidences';
+
 function initSupabaseClient(): SupabaseClient | null {
   if (!supabaseConfig.isConfigured) return null;
   try {
@@ -54,6 +56,52 @@ function initSupabaseClient(): SupabaseClient | null {
 }
 
 export const supabase: SupabaseClient | null = initSupabaseClient();
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('No se pudo leer el archivo local.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function uploadEvidenceToStorage(
+  serviceId: string,
+  blob: Blob,
+  kind: 'photo' | 'video' | 'audio',
+  extension: string
+): Promise<{url: string; storedInCloud: boolean; fallbackReason?: string}> {
+  const safeExt = extension.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+  const filePath = `${serviceId}/${kind}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${safeExt}`;
+
+  if (supabase) {
+    try {
+      const {error: uploadError} = await supabase.storage
+        .from(SUPABASE_STORAGE_BUCKET)
+        .upload(filePath, blob, {
+          contentType: blob.type || undefined,
+          upsert: false,
+        });
+
+      if (!uploadError) {
+        const {data} = supabase.storage.from(SUPABASE_STORAGE_BUCKET).getPublicUrl(filePath);
+        if (data?.publicUrl) {
+          return {url: data.publicUrl, storedInCloud: true};
+        }
+      } else {
+        console.warn('Supabase Storage upload fallback:', uploadError.message);
+        const dataUrl = await blobToDataUrl(blob);
+        return {url: dataUrl, storedInCloud: false, fallbackReason: uploadError.message};
+      }
+    } catch (err) {
+      console.warn('Supabase Storage unexpected error:', err);
+    }
+  }
+
+  const dataUrl = await blobToDataUrl(blob);
+  return {url: dataUrl, storedInCloud: false};
+}
 
 // --- Row Mappers (snake_case DB <-> camelCase App) ---
 

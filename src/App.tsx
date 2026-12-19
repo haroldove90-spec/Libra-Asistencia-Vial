@@ -22,10 +22,14 @@ const DEFAULT_TAB_FOR_ROLE: Record<AppRole, string> = {
 };
 
 const LibraWorkspace: React.FC = () => {
-  const {services, getProviderForRole} = useLibra();
+  const {services, getProviderForRole, setActiveViewRole} = useLibra();
   const [showSplash, setShowSplash] = useState(true);
   const [activeRole, setActiveRole] = useState<AppRole | null>(null);
   const [activeTab, setActiveTab] = useState<string>('mapa');
+
+  useEffect(() => {
+    setActiveViewRole(activeRole);
+  }, [activeRole, setActiveViewRole]);
 
   const handleSplashFinish = useCallback(() => {
     setShowSplash(false);

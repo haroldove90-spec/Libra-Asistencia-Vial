@@ -61,8 +61,10 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
     users,
     services,
     clientProfile,
+    isClientSuspended,
     calculateQuote,
     createServiceRequest,
+    cancelService,
     updateClientProfile,
     pushNotification,
   } = useLibra();
@@ -71,6 +73,8 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
   const [selectedService, setSelectedService] = useState<ServiceType>('librador');
   const [vehicleType, setVehicleType] = useState<VehicleType>(clientProfile.vehicleType);
   const [clientLocation, setClientLocation] = useState<LatLng>({lat: 19.427, lng: -99.1676});
+  const [gpsRecenterCount, setGpsRecenterCount] = useState(0);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [incidentAddress, setIncidentAddress] = useState(
     'Av. Paseo de la Reforma 350, Juárez, CDMX'
   );
@@ -138,6 +142,7 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
           lng: Number(pos.coords.longitude.toFixed(6)),
         };
         setClientLocation(coords);
+        setGpsRecenterCount((c) => c + 1);
         setIncidentAddress(`Ubicación GPS actual (${formatCoords(coords)})`);
         setLocatingGps(false);
         pushNotification(
@@ -288,6 +293,7 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
             <div className="xl:col-span-2">
               <LibraMap
                 center={activeService.clientLocation}
+                recenterKey={activeService.id}
                 zoom={14}
                 markers={mapMarkers}
                 routeOrigin={activeService.providerLocation}
@@ -365,6 +371,43 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
                   <Camera className="w-4 h-4" />
                   <span>Subir Fotos / Ver Dictamen PDF</span>
                 </button>
+
+                {(activeService.status === 'pendiente' || activeService.status === 'en_camino') && (
+                  confirmingCancel ? (
+                    <div className="rounded-xl border border-red-200 bg-red-50 p-3 space-y-2">
+                      <p className="text-xs font-bold text-red-800">
+                        ¿Confirmas cancelar esta solicitud?
+                      </p>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmingCancel(false)}
+                          className="min-h-[38px] rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          Mantener
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelService(activeService.id, 'Cancelado por el cliente');
+                            setConfirmingCancel(false);
+                          }}
+                          className="min-h-[38px] rounded-lg bg-red-600 text-white text-xs font-bold hover:bg-red-700 cursor-pointer"
+                        >
+                          Sí, cancelar
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingCancel(true)}
+                      className="w-full min-h-[42px] rounded-xl border border-red-200 text-red-700 bg-white text-xs font-bold hover:bg-red-50 transition-colors cursor-pointer"
+                    >
+                      Cancelar solicitud
+                    </button>
+                  )
+                )}
               </div>
             </div>
           </div>
@@ -397,6 +440,7 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
 
           <LibraMap
             center={clientLocation}
+            recenterKey={gpsRecenterCount}
             zoom={13}
             markers={mapMarkers}
             onMapClick={(pos) => {
@@ -532,6 +576,12 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
 
           {/* Automatic Quote Summary Box */}
           <div className="space-y-3 pt-4 border-t border-slate-200">
+            {isClientSuspended && (
+              <div className="rounded-xl bg-red-50 border border-red-200 p-3 text-xs font-semibold text-red-800">
+                Tu cuenta está suspendida por Administración. No es posible enviar nuevas solicitudes hasta su reactivación.
+              </div>
+            )}
+
             <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-4 space-y-2">
               <div className="flex items-center justify-between text-xs text-slate-600">
                 <span>Cotización automática ({SERVICE_LABELS[selectedService]})</span>
@@ -547,6 +597,12 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
                   Base {formatCurrencyMXN(quote.baseFare)} + {quote.distanceKm} km
                 </span>
               </div>
+              {quote.isNightTariff && quote.nightSurchargeAmount > 0 && (
+                <p className="text-xs font-semibold text-[#004B9A] flex items-center justify-between">
+                  <span>Tarifa nocturna (22:00–06:00 · +{quote.nightSurchargePercent}%)</span>
+                  <span className="font-mono">+{formatCurrencyMXN(quote.nightSurchargeAmount)}</span>
+                </p>
+              )}
               {quote.nearestProviderName && (
                 <p className="text-xs text-slate-600">
                   Unidad más cercana disponible: <strong className="text-black">{quote.nearestProviderName}</strong>
@@ -556,9 +612,16 @@ export const ClientModule: React.FC<ClientModuleProps> = ({activeTab, onSelectTa
 
             <button
               type="submit"
-              className="w-full min-h-[50px] rounded-xl bg-[#004B9A] text-white text-sm sm:text-base font-bold hover:bg-[#003b7a] active:scale-[0.99] transition-all cursor-pointer"
+              disabled={isClientSuspended}
+              className={`w-full min-h-[50px] rounded-xl text-sm sm:text-base font-bold transition-all ${
+                isClientSuspended
+                  ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                  : 'bg-[#004B9A] text-white hover:bg-[#003b7a] active:scale-[0.99] cursor-pointer'
+              }`}
             >
-              Confirmar y Solicitar {SERVICE_OPTIONS.find((s) => s.type === selectedService)?.label}
+              {isClientSuspended
+                ? 'Cuenta suspendida'
+                : `Confirmar y Solicitar ${SERVICE_OPTIONS.find((s) => s.type === selectedService)?.label}`}
             </button>
           </div>
         </form>

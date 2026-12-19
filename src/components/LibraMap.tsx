@@ -8,7 +8,7 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import {LatLng, ProviderType, SERVICE_LABELS} from '../types/libra';
-import {DEFAULT_CENTER, formatCoords} from '../utils/geo';
+import {calcDistanceKm, DEFAULT_CENTER, formatCoords} from '../utils/geo';
 
 export interface MapMarkerItem {
   id: string;
@@ -20,11 +20,38 @@ export interface MapMarkerItem {
   online?: boolean;
 }
 
+const MapCameraController: React.FC<{
+  center?: LatLng;
+  recenterKey?: string | number;
+}> = ({center, recenterKey}) => {
+  const map = useMap();
+  const lastCenterRef = useRef<LatLng | null>(null);
+  const lastKeyRef = useRef<string | number | undefined>(recenterKey);
+
+  useEffect(() => {
+    if (!map || !center) return;
+    const keyChanged = recenterKey !== undefined && recenterKey !== lastKeyRef.current;
+    const movedFar =
+      !lastCenterRef.current || calcDistanceKm(lastCenterRef.current, center) >= 0.08;
+
+    if (keyChanged || (lastCenterRef.current && movedFar)) {
+      map.panTo(center);
+    }
+    lastCenterRef.current = center;
+    lastKeyRef.current = recenterKey;
+  }, [map, center?.lat, center?.lng, recenterKey]);
+
+  return null;
+};
+
 interface RouteOverlayProps {
   origin?: LatLng;
   destination?: LatLng;
   onRouteComputed?: (info: {distanceMeters: number; durationMillis: number}) => void;
 }
+
+const ROUTE_MIN_RECOMPUTE_MS = 30000;
+const ROUTE_MIN_MOVE_KM = 0.3;
 
 const RouteOverlay: React.FC<RouteOverlayProps> = ({
   origin,
@@ -34,7 +61,10 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
   const map = useMap();
   const routesLib = useMapsLibrary('routes');
   const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
+  const lastOriginRef = useRef<LatLng | null>(null);
+  const lastDestKeyRef = useRef<string | null>(null);
+  const lastFetchTimeRef = useRef<number>(0);
+  const fittedDestKeyRef = useRef<string | null>(null);
   const inFlightRef = useRef<{
     key: string;
     promise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
@@ -45,38 +75,48 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
     onRouteComputedRef.current = onRouteComputed;
   });
 
-  // Round coordinates to 4 decimals (~11m) to avoid excessive Routes API quota consumption
-  const originKey = origin ? `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}` : '';
+  const originLat = origin?.lat;
+  const originLng = origin?.lng;
   const destKey = destination ? `${destination.lat.toFixed(4)},${destination.lng.toFixed(4)}` : '';
 
   useEffect(() => {
-    if (!originKey || !destKey || !routesLib || !map) {
+    if (originLat == null || originLng == null || !destKey || !routesLib || !map) {
       polylinesRef.current.forEach((p) => p.setMap(null));
       polylinesRef.current = [];
+      lastOriginRef.current = null;
+      lastDestKeyRef.current = null;
+      fittedDestKeyRef.current = null;
       return;
     }
 
-    const requestKey = `${originKey}->${destKey}`;
-    if (lastFetchedKeyRef.current === requestKey) {
+    const currentOrigin: LatLng = {lat: originLat, lng: originLng};
+    const now = Date.now();
+    const destChanged = lastDestKeyRef.current !== destKey;
+    const movedEnough =
+      !lastOriginRef.current ||
+      calcDistanceKm(lastOriginRef.current, currentOrigin) >= ROUTE_MIN_MOVE_KM;
+    const enoughTimeElapsed = now - lastFetchTimeRef.current >= ROUTE_MIN_RECOMPUTE_MS;
+    const hasPolyline = polylinesRef.current.length > 0;
+
+    // Preserve existing polyline while the live marker glides smoothly without burning Routes API quota
+    if (hasPolyline && !destChanged && !(movedEnough && enoughTimeElapsed)) {
       polylinesRef.current.forEach((p) => {
         if (p.getMap() !== map) p.setMap(map);
       });
       return;
     }
 
+    const requestKey = `${originLat.toFixed(4)},${originLng.toFixed(4)}->${destKey}`;
     let cancelled = false;
     let activePromise: ReturnType<typeof google.maps.routes.Route.computeRoutes>;
 
     if (inFlightRef.current?.key === requestKey) {
       activePromise = inFlightRef.current.promise;
     } else {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-      const [oLat, oLng] = originKey.split(',').map(Number);
       const [dLat, dLng] = destKey.split(',').map(Number);
 
       activePromise = routesLib.Route.computeRoutes({
-        origin: {lat: oLat, lng: oLng},
+        origin: {lat: originLat, lng: originLng},
         destination: {lat: dLat, lng: dLng},
         travelMode: 'DRIVING' as google.maps.TravelMode,
         fields: ['path', 'distanceMeters', 'durationMillis', 'viewport'],
@@ -90,10 +130,14 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
         if (inFlightRef.current?.key === requestKey) {
           inFlightRef.current = null;
         }
-        lastFetchedKeyRef.current = requestKey;
+        lastOriginRef.current = currentOrigin;
+        lastDestKeyRef.current = destKey;
+        lastFetchTimeRef.current = Date.now();
+
         const primary = routes?.[0];
         if (!primary) return;
 
+        polylinesRef.current.forEach((p) => p.setMap(null));
         const lines = primary.createPolylines();
         lines.forEach((line: google.maps.Polyline) => {
           line.setOptions({
@@ -105,8 +149,9 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
         });
         polylinesRef.current = lines;
 
-        if (primary.viewport) {
+        if (primary.viewport && fittedDestKeyRef.current !== destKey) {
           map.fitBounds(primary.viewport, 48);
+          fittedDestKeyRef.current = destKey;
         }
 
         if (onRouteComputedRef.current && primary.distanceMeters != null) {
@@ -121,7 +166,7 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
         if (inFlightRef.current?.key === requestKey) {
           inFlightRef.current = null;
         }
-        lastFetchedKeyRef.current = requestKey;
+        lastFetchTimeRef.current = Date.now();
         const msg = String(err);
         if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429') || msg.includes('OVER_QUERY_LIMIT')) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
@@ -131,7 +176,7 @@ const RouteOverlay: React.FC<RouteOverlayProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [originKey, destKey, routesLib, map]);
+  }, [originLat, originLng, destKey, routesLib, map]);
 
   useEffect(() => {
     return () => {
@@ -199,6 +244,7 @@ const InteractiveMarker: React.FC<{item: MapMarkerItem}> = ({item}) => {
 
 interface LibraMapProps {
   center?: LatLng;
+  recenterKey?: string | number;
   zoom?: number;
   markers: MapMarkerItem[];
   routeOrigin?: LatLng;
@@ -210,6 +256,7 @@ interface LibraMapProps {
 
 export const LibraMap: React.FC<LibraMapProps> = ({
   center = DEFAULT_CENTER,
+  recenterKey,
   zoom = 13,
   markers,
   routeOrigin,
@@ -254,6 +301,7 @@ export const LibraMap: React.FC<LibraMapProps> = ({
           }
         }}
       >
+        <MapCameraController center={center} recenterKey={recenterKey} />
         {markers.map((m) => (
           <InteractiveMarker key={m.id} item={m} />
         ))}

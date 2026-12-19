@@ -97,12 +97,32 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
     return activeServices[0];
   }, [activeServices, selectedLiveServiceId]);
 
-  const totalRevenue = useMemo(
-    () => services.reduce((acc, s) => acc + s.quotedPrice, 0),
+  const completedRevenue = useMemo(
+    () =>
+      services
+        .filter((s) => s.status === 'finalizado')
+        .reduce((acc, s) => acc + s.quotedPrice, 0),
     [services]
   );
-  const totalCommissions = useMemo(
-    () => services.reduce((acc, s) => acc + s.commissionAmount, 0),
+  const inProgressRevenue = useMemo(
+    () =>
+      services
+        .filter((s) => s.status !== 'finalizado' && s.status !== 'cancelado')
+        .reduce((acc, s) => acc + s.quotedPrice, 0),
+    [services]
+  );
+  const completedCommissions = useMemo(
+    () =>
+      services
+        .filter((s) => s.status === 'finalizado')
+        .reduce((acc, s) => acc + s.commissionAmount, 0),
+    [services]
+  );
+  const inProgressCommissions = useMemo(
+    () =>
+      services
+        .filter((s) => s.status !== 'finalizado' && s.status !== 'cancelado')
+        .reduce((acc, s) => acc + s.commissionAmount, 0),
     [services]
   );
 
@@ -148,15 +168,21 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
             </p>
           </div>
           <div className="rounded-2xl bg-white border border-slate-200 p-4">
-            <p className="text-xs font-semibold text-slate-500">Ingresos totales</p>
+            <p className="text-xs font-semibold text-slate-500">Ingresos cobrados</p>
             <p className="mt-1 text-2xl font-extrabold font-mono text-black">
-              {formatCurrencyMXN(totalRevenue)}
+              {formatCurrencyMXN(completedRevenue)}
+            </p>
+            <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+              En curso: {formatCurrencyMXN(inProgressRevenue)}
             </p>
           </div>
           <div className="rounded-2xl bg-white border border-slate-200 p-4">
-            <p className="text-xs font-semibold text-slate-500">Comisiones Libra</p>
+            <p className="text-xs font-semibold text-slate-500">Comisiones cobradas</p>
             <p className="mt-1 text-2xl font-extrabold font-mono text-emerald-700">
-              {formatCurrencyMXN(totalCommissions)}
+              {formatCurrencyMXN(completedCommissions)}
+            </p>
+            <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+              Proyectado: {formatCurrencyMXN(inProgressCommissions)}
             </p>
           </div>
         </div>
@@ -190,6 +216,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
 
             <LibraMap
               center={selectedLiveService?.clientLocation}
+              recenterKey={selectedLiveService?.id}
               zoom={13}
               markers={liveMarkers}
               routeOrigin={selectedLiveService?.providerLocation}
@@ -285,7 +312,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
         {/* Interactive Status Filter Controls */}
         <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl w-fit">
           {(
-            ['todos', 'pendiente', 'en_camino', 'en_sitio', 'en_atencion', 'finalizado'] as const
+            ['todos', 'pendiente', 'en_camino', 'en_sitio', 'en_atencion', 'finalizado', 'cancelado'] as const
           ).map((st) => (
             <button
               key={st}
@@ -341,15 +368,14 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                           {srv.vehicleSummary} · {srv.vehiclePlate}
                         </p>
                       </td>
-                      <td className="py-3.5 px-4 min-w-[200px]">
+                      <td className="py-3.5 px-4 min-w-[220px]">
                         <select
                           value={srv.providerId || ''}
-                          onChange={(e) => {
-                            if (e.target.value) manualAssignService(srv.id, e.target.value);
-                          }}
-                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-black"
+                          disabled={srv.status === 'finalizado' || srv.status === 'cancelado'}
+                          onChange={(e) => manualAssignService(srv.id, e.target.value)}
+                          className="w-full min-h-[38px] rounded-lg border border-slate-300 bg-white disabled:bg-slate-50 px-2.5 text-xs font-semibold text-black"
                         >
-                          <option value="">-- Asignar manualmente --</option>
+                          <option value="">-- Sin asignar (Pendiente) --</option>
                           {compatibleProviders.map((p) => (
                             <option key={p.id} value={p.id}>
                               {p.name} ({p.unitName || p.vehiclePlate}){' '}
@@ -357,6 +383,11 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                             </option>
                           ))}
                         </select>
+                        {srv.status === 'pendiente' && srv.rejectedProviderIds.length > 0 && (
+                          <p className="mt-1 text-[11px] font-bold text-red-600">
+                            Rechazado por {srv.rejectedProviderIds.length} unidad(es) — asignar manual
+                          </p>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <select
@@ -685,9 +716,26 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                   />
                 </div>
 
+                {newUserForm.role !== 'client' && (
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Nombre / Clave de Unidad
+                    </label>
+                    <input
+                      type="text"
+                      value={newUserForm.unitName}
+                      onChange={(e) =>
+                        setNewUserForm({...newUserForm, unitName: e.target.value})
+                      }
+                      placeholder="Ej. Grúa Plataforma G-15 / Unidad Librador L-08"
+                      className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm text-black"
+                    />
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Unidad / Vehículo
+                    Modelo de Vehículo
                   </label>
                   <input
                     type="text"
@@ -695,7 +743,7 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                     onChange={(e) =>
                       setNewUserForm({...newUserForm, vehicleModel: e.target.value})
                     }
-                    placeholder="Ej. Grúa Isuzu 2024"
+                    placeholder="Ej. Isuzu ELF 600 2024"
                     className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm text-black"
                   />
                 </div>
@@ -754,23 +802,30 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {tariffs.map((rule) => {
+          const hasDraft = Boolean(editingTariffs[rule.serviceType]);
           const draft = editingTariffs[rule.serviceType] || rule;
           const setDraft = (next: TariffRule) =>
             setEditingTariffs((prev) => ({...prev, [rule.serviceType]: next}));
+          const clearDraft = () =>
+            setEditingTariffs((prev) => {
+              const next = {...prev};
+              delete next[rule.serviceType];
+              return next;
+            });
 
           return (
             <div
               key={rule.serviceType}
               className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <h2 className="text-base font-bold text-[#004B9A]">{rule.label}</h2>
                 <span className="font-mono text-xs text-slate-500">
-                  Comisión {draft.commissionPercent}%
+                  {hasDraft ? 'Editando · ' : ''}Comisión {draft.commissionPercent}%
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     Tarifa base (MXN)
@@ -810,11 +865,26 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                     className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm font-mono font-bold text-black"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Nocturno (%)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={draft.nightSurchargePercent}
+                    onChange={(e) =>
+                      setDraft({...draft, nightSurchargePercent: Number(e.target.value)})
+                    }
+                    className="w-full min-h-[42px] rounded-xl border border-slate-300 px-3 text-sm font-mono font-bold text-black"
+                  />
+                </div>
               </div>
 
               <div className="border-t border-slate-100 pt-3">
                 <p className="text-xs font-bold text-slate-600 mb-2">
-                  Multiplicador por tipo de vehículo
+                  Multiplicador por tipo de vehículo (nocturno activo 22:00–06:00)
                 </p>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   {(Object.keys(VEHICLE_LABELS) as VehicleType[]).map((vt) => (
@@ -844,10 +914,22 @@ export const AdminModule: React.FC<AdminModuleProps> = ({activeTab}) => {
                 </div>
               </div>
 
-              <div className="flex justify-end pt-1">
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {hasDraft && (
+                  <button
+                    type="button"
+                    onClick={clearDraft}
+                    className="min-h-[42px] px-3.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Descartar
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => updateTariff(draft)}
+                  onClick={() => {
+                    updateTariff(draft);
+                    clearDraft();
+                  }}
                   className="inline-flex items-center gap-1.5 min-h-[42px] px-4 rounded-xl bg-[#004B9A] text-white text-xs font-bold hover:bg-[#003b7a] cursor-pointer"
                 >
                   <UserCheck className="w-4 h-4" />

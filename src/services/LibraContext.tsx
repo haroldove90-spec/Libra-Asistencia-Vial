@@ -372,6 +372,9 @@ export interface QuoteBreakdown {
   distanceCost: number;
   vehicleMultiplier: number;
   subtotal: number;
+  isNightTariff: boolean;
+  nightSurchargePercent: number;
+  nightSurchargeAmount: number;
   totalPrice: number;
   commissionAmount: number;
   providerEarnings: number;
@@ -384,9 +387,12 @@ interface LibraContextValue {
   tariffs: TariffRule[];
   services: ServiceRequest[];
   clientProfile: ClientProfile;
+  isClientSuspended: boolean;
   notifications: AppNotification[];
   soundEnabled: boolean;
   setSoundEnabled: (enabled: boolean) => void;
+  activeViewRole: AppRole | null;
+  setActiveViewRole: (role: AppRole | null) => void;
   dismissNotification: (id: string) => void;
   pushNotification: (title: string, message: string, tone?: 'info' | 'success' | 'alert', serviceId?: string) => void;
 
@@ -405,7 +411,8 @@ interface LibraContextValue {
     destinationAddress?: string;
     clientLocation: LatLng;
     extraTransferKm?: number;
-  }) => ServiceRequest;
+  }) => ServiceRequest | null;
+  cancelService: (serviceId: string, reason?: string) => void;
   acceptService: (serviceId: string, providerId: string) => void;
   rejectService: (serviceId: string, providerId: string) => void;
   manualAssignService: (serviceId: string, providerId: string) => void;
@@ -414,7 +421,10 @@ interface LibraContextValue {
   saveDictamen: (serviceId: string, dictamen: DictamenData) => void;
 
   // Providers & GPS
+  getProvidersForRole: (role: ProviderType) => UserRecord[];
   getProviderForRole: (role: ProviderType) => UserRecord | undefined;
+  selectedProviderByRole: Partial<Record<ProviderType, string>>;
+  selectProviderForRole: (role: ProviderType, providerId: string) => void;
   toggleProviderOnline: (providerId: string) => void;
   updateProviderLocation: (providerId: string, location: LatLng) => void;
   advanceProviderTowardsActiveService: (providerId: string) => void;
@@ -443,18 +453,105 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
   const [state, setState] = useState<PersistedState>(loadInitialState);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [activeViewRole, setActiveViewRole] = useState<AppRole | null>(null);
+  const [selectedProviderByRole, setSelectedProviderByRole] = useState<
+    Partial<Record<ProviderType, string>>
+  >({});
+
+  const stateRef = useRef(state);
   const soundEnabledRef = useRef(soundEnabled);
+  const activeViewRoleRef = useRef<AppRole | null>(activeViewRole);
+  const selectedProviderByRoleRef = useRef(selectedProviderByRole);
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const localServiceWriteTsRef = useRef<Map<string, number>>(new Map());
+  const lastSyncErrorAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
 
   useEffect(() => {
     soundEnabledRef.current = soundEnabled;
   }, [soundEnabled]);
 
+  useEffect(() => {
+    activeViewRoleRef.current = activeViewRole;
+  }, [activeViewRole]);
+
+  useEffect(() => {
+    selectedProviderByRoleRef.current = selectedProviderByRole;
+  }, [selectedProviderByRole]);
+
+  const dismissNotification = useCallback((id: string) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+  }, []);
+
+  const pushLocalOnlyNotification = useCallback(
+    (
+      title: string,
+      message: string,
+      tone: 'info' | 'success' | 'alert' = 'info',
+      serviceId?: string
+    ) => {
+      const item: AppNotification = {
+        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        message,
+        tone,
+        createdAt: new Date().toISOString(),
+        serviceId,
+      };
+      setNotifications((prev) => [item, ...prev].slice(0, 5));
+      if (soundEnabledRef.current) {
+        playNotificationSound(tone);
+      }
+      triggerSystemNotification(title, message);
+      window.setTimeout(() => {
+        setNotifications((prev) => prev.filter((n) => n.id !== item.id));
+      }, 6500);
+      return item;
+    },
+    []
+  );
+
+  const pushNotification = useCallback(
+    (
+      title: string,
+      message: string,
+      tone: 'info' | 'success' | 'alert' = 'info',
+      serviceId?: string
+    ) => {
+      const item = pushLocalOnlyNotification(title, message, tone, serviceId);
+      try {
+        channelRef.current?.postMessage({type: 'NOTIFY', payload: item});
+      } catch {
+        // Ignore cross-tab broadcast errors
+      }
+    },
+    [pushLocalOnlyNotification]
+  );
+
+  const reportSupabaseWriteError = useCallback(
+    (tableLabel: string, errorMessage: string) => {
+      console.error(`Supabase sync error (${tableLabel}):`, errorMessage);
+      const now = Date.now();
+      if (now - lastSyncErrorAtRef.current > 8000) {
+        lastSyncErrorAtRef.current = now;
+        pushLocalOnlyNotification(
+          'Aviso de sincronización',
+          `No se pudo guardar en ${tableLabel}. Verifica tu conexión o el esquema SQL (${errorMessage}).`,
+          'alert'
+        );
+      }
+    },
+    [pushLocalOnlyNotification]
+  );
+
   const persistAndBroadcast = useCallback((next: PersistedState) => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
     } catch {
-      // Storage full fallback (e.g., large video blobs)
+      // Storage full fallback (e.g., offline large media)
     }
     try {
       channelRef.current?.postMessage({type: 'STATE_SYNC', payload: next});
@@ -463,54 +560,69 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     }
   }, []);
 
-  const syncDiffToSupabase = useCallback((prev: PersistedState, next: PersistedState) => {
-    if (!supabase) return;
+  const syncDiffToSupabase = useCallback(
+    (prev: PersistedState, next: PersistedState) => {
+      const client = supabase;
+      if (!client) return;
 
-    const changedUsers = next.users.filter((u) => {
-      const old = prev.users.find((p) => p.id === u.id);
-      return !old || JSON.stringify(old) !== JSON.stringify(u);
-    });
-    if (changedUsers.length > 0) {
-      supabase
-        .from(SUPABASE_TABLES.users)
-        .upsert(changedUsers.map(mapUserToDb), {onConflict: 'id'})
-        .then(() => {});
-    }
+      const changedUsers = next.users.filter((u) => {
+        const old = prev.users.find((p) => p.id === u.id);
+        return !old || JSON.stringify(old) !== JSON.stringify(u);
+      });
+      if (changedUsers.length > 0) {
+        client
+          .from(SUPABASE_TABLES.users)
+          .upsert(changedUsers.map(mapUserToDb), {onConflict: 'id'})
+          .then(({error}) => {
+            if (error) reportSupabaseWriteError('usuarios', error.message);
+          });
+      }
 
-    const changedTariffs = next.tariffs.filter((t) => {
-      const old = prev.tariffs.find((p) => p.serviceType === t.serviceType);
-      return !old || JSON.stringify(old) !== JSON.stringify(t);
-    });
-    if (changedTariffs.length > 0) {
-      supabase
-        .from(SUPABASE_TABLES.tariffs)
-        .upsert(changedTariffs.map(mapTariffToDb), {onConflict: 'service_type'})
-        .then(() => {});
-    }
+      const changedTariffs = next.tariffs.filter((t) => {
+        const old = prev.tariffs.find((p) => p.serviceType === t.serviceType);
+        return !old || JSON.stringify(old) !== JSON.stringify(t);
+      });
+      if (changedTariffs.length > 0) {
+        client
+          .from(SUPABASE_TABLES.tariffs)
+          .upsert(changedTariffs.map(mapTariffToDb), {onConflict: 'service_type'})
+          .then(({error}) => {
+            if (error) reportSupabaseWriteError('tarifas', error.message);
+          });
+      }
 
-    const changedServices = next.services.filter((s) => {
-      const old = prev.services.find((p) => p.id === s.id);
-      return !old || JSON.stringify(old) !== JSON.stringify(s);
-    });
-    if (changedServices.length > 0) {
-      supabase
-        .from(SUPABASE_TABLES.services)
-        .upsert(changedServices.map(mapServiceToDb), {onConflict: 'id'})
-        .then(() => {});
-    }
+      const changedServices = next.services.filter((s) => {
+        const old = prev.services.find((p) => p.id === s.id);
+        return !old || JSON.stringify(old) !== JSON.stringify(s);
+      });
+      if (changedServices.length > 0) {
+        const now = Date.now();
+        changedServices.forEach((s) => localServiceWriteTsRef.current.set(s.id, now));
+        client
+          .from(SUPABASE_TABLES.services)
+          .upsert(changedServices.map(mapServiceToDb), {onConflict: 'id'})
+          .then(({error}) => {
+            if (error) reportSupabaseWriteError('servicios', error.message);
+          });
+      }
 
-    if (JSON.stringify(prev.clientProfile) !== JSON.stringify(next.clientProfile)) {
-      supabase
-        .from(SUPABASE_TABLES.clientProfiles)
-        .upsert(mapClientProfileToDb(next.clientProfile), {onConflict: 'id'})
-        .then(() => {});
-    }
-  }, []);
+      if (JSON.stringify(prev.clientProfile) !== JSON.stringify(next.clientProfile)) {
+        client
+          .from(SUPABASE_TABLES.clientProfiles)
+          .upsert(mapClientProfileToDb(next.clientProfile), {onConflict: 'id'})
+          .then(({error}) => {
+            if (error) reportSupabaseWriteError('perfil de cliente', error.message);
+          });
+      }
+    },
+    [reportSupabaseWriteError]
+  );
 
   const updateState = useCallback(
     (updater: (prev: PersistedState) => PersistedState) => {
       setState((prev) => {
         const next = updater(prev);
+        stateRef.current = next;
         persistAndBroadcast(next);
         syncDiffToSupabase(prev, next);
         return next;
@@ -519,7 +631,7 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     [persistAndBroadcast, syncDiffToSupabase]
   );
 
-  // Supabase initial hydration & Realtime sync across devices
+  // Supabase initial hydration & Realtime sync across devices with sound alerts
   useEffect(() => {
     const client = supabase;
     if (!client) return;
@@ -536,6 +648,12 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
 
         if (!active) return;
 
+        const schemaInitialized =
+          !usersRes.error &&
+          !servicesRes.error &&
+          Array.isArray(usersRes.data) &&
+          usersRes.data.length > 0;
+
         setState((prev) => {
           const next: PersistedState = {
             users:
@@ -546,15 +664,20 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
               !tariffsRes.error && tariffsRes.data && tariffsRes.data.length > 0
                 ? tariffsRes.data.map((r) => mapTariffFromDb(r as Record<string, unknown>))
                 : prev.tariffs,
+            // When Supabase schema is live, trust Supabase services list directly (even if empty)
+            // so all devices stay 100% consistent without ghost local demo records disappearing later
             services:
-              !servicesRes.error && servicesRes.data && servicesRes.data.length > 0
-                ? servicesRes.data.map((r) => mapServiceFromDb(r as Record<string, unknown>))
+              !servicesRes.error && Array.isArray(servicesRes.data)
+                ? servicesRes.data.length > 0 || schemaInitialized
+                  ? servicesRes.data.map((r) => mapServiceFromDb(r as Record<string, unknown>))
+                  : prev.services
                 : prev.services,
             clientProfile:
               !profileRes.error && profileRes.data && profileRes.data.length > 0
                 ? mapClientProfileFromDb(profileRes.data[0] as Record<string, unknown>)
                 : prev.clientProfile,
           };
+          stateRef.current = next;
           try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
           } catch {
@@ -577,13 +700,145 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         (payload) => {
           if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
           const incoming = mapServiceFromDb(payload.new as Record<string, unknown>);
+          const prevService = stateRef.current.services.find((s) => s.id === incoming.id);
+          const lastLocalWrite = localServiceWriteTsRef.current.get(incoming.id) ?? 0;
+          const isRemoteEvent = Date.now() - lastLocalWrite > 2500;
+
           setState((prev) => {
             const exists = prev.services.some((s) => s.id === incoming.id);
             const nextServices = exists
               ? prev.services.map((s) => (s.id === incoming.id ? incoming : s))
               : [incoming, ...prev.services];
-            return {...prev, services: nextServices};
+            const nextState = {...prev, services: nextServices};
+            stateRef.current = nextState;
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(nextState));
+            } catch {
+              // Ignore
+            }
+            return nextState;
           });
+
+          if (!isRemoteEvent) return;
+
+          const currentRole = activeViewRoleRef.current;
+          const currentClientId = stateRef.current.clientProfile.id;
+
+          // 1. New pending request created on another device
+          if (!prevService && incoming.status === 'pendiente') {
+            if (currentRole === 'admin' || currentRole === incoming.serviceType) {
+              pushLocalOnlyNotification(
+                `Nueva solicitud · ${SERVICE_LABELS[incoming.serviceType]}`,
+                `${incoming.folio} en ${incoming.incidentAddress} · ${incoming.clientName} ($${incoming.quotedPrice} MXN)`,
+                'alert',
+                incoming.id
+              );
+            }
+            return;
+          }
+
+          if (!prevService) return;
+
+          // 2. Legal dossier enabled remotely -> Alert Abogado & Admin
+          if (!prevService.dictamen?.legalAdviceEnabled && incoming.dictamen?.legalAdviceEnabled) {
+            if (currentRole === 'abogado' || currentRole === 'admin') {
+              pushLocalOnlyNotification(
+                `Expediente jurídico habilitado · ${incoming.folio}`,
+                `Disponible para asesoría legal en el módulo de Abogado Vial.`,
+                'alert',
+                incoming.id
+              );
+            }
+          }
+
+          // 3. Status or assignment changed remotely
+          const statusChanged = prevService.status !== incoming.status;
+          const providerChanged = prevService.providerId !== incoming.providerId;
+
+          if (statusChanged || providerChanged) {
+            if (currentRole === 'client' && incoming.clientId === currentClientId) {
+              if (incoming.status === 'cancelado') {
+                pushLocalOnlyNotification(
+                  `Servicio cancelado · ${incoming.folio}`,
+                  'Tu solicitud ha sido marcada como cancelada.',
+                  'alert',
+                  incoming.id
+                );
+              } else if (providerChanged && incoming.providerName) {
+                pushLocalOnlyNotification(
+                  'Unidad asignada en camino',
+                  `${incoming.providerName} (${incoming.providerUnit || 'Unidad Libra'}) atiende ${incoming.folio}. ETA: ${incoming.estimatedEtaMin} min.`,
+                  'success',
+                  incoming.id
+                );
+              } else if (statusChanged) {
+                pushLocalOnlyNotification(
+                  `Actualización · ${incoming.folio}`,
+                  `Tu asistencia cambió a: ${STATUS_LABELS[incoming.status]}.`,
+                  incoming.status === 'finalizado' ? 'success' : 'info',
+                  incoming.id
+                );
+              }
+            } else if (
+              currentRole &&
+              currentRole !== 'admin' &&
+              currentRole !== 'client'
+            ) {
+              const selectedId = selectedProviderByRoleRef.current[currentRole];
+              const myProvider =
+                (selectedId && stateRef.current.users.find((u) => u.id === selectedId)) ||
+                stateRef.current.users.find((u) => u.role === currentRole);
+
+              if (myProvider && incoming.providerId === myProvider.id && providerChanged) {
+                pushLocalOnlyNotification(
+                  `Servicio asignado · ${incoming.folio}`,
+                  `Administración te asignó la asistencia en ${incoming.incidentAddress}.`,
+                  'alert',
+                  incoming.id
+                );
+              } else if (
+                myProvider &&
+                prevService.providerId === myProvider.id &&
+                incoming.status === 'cancelado'
+              ) {
+                pushLocalOnlyNotification(
+                  `Servicio cancelado · ${incoming.folio}`,
+                  'El cliente o administración canceló esta solicitud.',
+                  'alert',
+                  incoming.id
+                );
+              }
+            } else if (currentRole === 'admin' && statusChanged) {
+              pushLocalOnlyNotification(
+                `${incoming.folio} · ${STATUS_LABELS[incoming.status]}`,
+                `${SERVICE_LABELS[incoming.serviceType]} — ${incoming.clientName}`,
+                incoming.status === 'cancelado' ? 'alert' : 'info',
+                incoming.id
+              );
+            }
+          }
+
+          // 4. All online providers rejected -> alert Admin
+          if (
+            currentRole === 'admin' &&
+            incoming.status === 'pendiente' &&
+            incoming.rejectedProviderIds.length > prevService.rejectedProviderIds.length
+          ) {
+            const onlineCompatible = stateRef.current.users.filter(
+              (u) => u.role === incoming.serviceType && u.active && u.online
+            );
+            const allRejected =
+              onlineCompatible.length > 0 &&
+              onlineCompatible.every((u) => incoming.rejectedProviderIds.includes(u.id));
+            if (allRejected) {
+              pushLocalOnlyNotification(
+                `Requiere asignación manual · ${incoming.folio}`,
+                `Todas las unidades en línea rechazaron esta solicitud de ${SERVICE_LABELS[incoming.serviceType]}.`,
+                'alert',
+                incoming.id
+              );
+            }
+          }
         }
       )
       .on(
@@ -597,7 +852,9 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
             const nextUsers = exists
               ? prev.users.map((u) => (u.id === incoming.id ? incoming : u))
               : [incoming, ...prev.users];
-            return {...prev, users: nextUsers};
+            const nextState = {...prev, users: nextUsers};
+            stateRef.current = nextState;
+            return nextState;
           });
         }
       )
@@ -607,12 +864,16 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         (payload) => {
           if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
           const incoming = mapTariffFromDb(payload.new as Record<string, unknown>);
-          setState((prev) => ({
-            ...prev,
-            tariffs: prev.tariffs.map((t) =>
-              t.serviceType === incoming.serviceType ? incoming : t
-            ),
-          }));
+          setState((prev) => {
+            const nextState = {
+              ...prev,
+              tariffs: prev.tariffs.map((t) =>
+                t.serviceType === incoming.serviceType ? incoming : t
+              ),
+            };
+            stateRef.current = nextState;
+            return nextState;
+          });
         }
       )
       .on(
@@ -621,7 +882,11 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         (payload) => {
           if (!active || !payload.new || Object.keys(payload.new).length === 0) return;
           const incoming = mapClientProfileFromDb(payload.new as Record<string, unknown>);
-          setState((prev) => ({...prev, clientProfile: incoming}));
+          setState((prev) => {
+            const nextState = {...prev, clientProfile: incoming};
+            stateRef.current = nextState;
+            return nextState;
+          });
         }
       )
       .subscribe();
@@ -630,7 +895,7 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
       active = false;
       client.removeChannel(realtimeChannel);
     };
-  }, []);
+  }, [pushLocalOnlyNotification]);
 
   // Real-time cross-tab synchronization via BroadcastChannel
   useEffect(() => {
@@ -639,7 +904,9 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     channelRef.current = channel;
     channel.onmessage = (event) => {
       if (event.data?.type === 'STATE_SYNC' && event.data.payload) {
-        setState(event.data.payload as PersistedState);
+        const synced = event.data.payload as PersistedState;
+        stateRef.current = synced;
+        setState(synced);
       }
       if (event.data?.type === 'NOTIFY' && event.data.payload) {
         const n = event.data.payload as AppNotification;
@@ -655,41 +922,10 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     };
   }, []);
 
-  const dismissNotification = useCallback((id: string) => {
-    setNotifications((prev) => prev.filter((n) => n.id !== id));
-  }, []);
-
-  const pushNotification = useCallback(
-    (
-      title: string,
-      message: string,
-      tone: 'info' | 'success' | 'alert' = 'info',
-      serviceId?: string
-    ) => {
-      const item: AppNotification = {
-        id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        title,
-        message,
-        tone,
-        createdAt: new Date().toISOString(),
-        serviceId,
-      };
-      setNotifications((prev) => [item, ...prev].slice(0, 5));
-      if (soundEnabledRef.current) {
-        playNotificationSound(tone);
-      }
-      triggerSystemNotification(title, message);
-      try {
-        channelRef.current?.postMessage({type: 'NOTIFY', payload: item});
-      } catch {
-        // Ignore
-      }
-      window.setTimeout(() => {
-        setNotifications((prev) => prev.filter((n) => n.id !== item.id));
-      }, 6500);
-    },
-    []
-  );
+  const isClientSuspended = useMemo(() => {
+    const clientUser = state.users.find((u) => u.id === state.clientProfile.id);
+    return clientUser ? !clientUser.active : false;
+  }, [state.clientProfile.id, state.users]);
 
   const calculateQuote = useCallback(
     (
@@ -723,8 +959,18 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
       const multiplier = rule.vehicleMultipliers[vehicleType] ?? 1;
       const distanceCost = Math.round(totalDistanceKm * rule.perKmRate);
       const subtotal = Math.round((rule.baseFare + distanceCost) * multiplier);
-      const commissionAmount = Math.round((subtotal * rule.commissionPercent) / 100);
-      const providerEarnings = subtotal - commissionAmount;
+
+      // Night tariff applies automatically between 22:00 and 06:00 local time
+      const currentHour = new Date().getHours();
+      const isNightTariff = currentHour >= 22 || currentHour < 6;
+      const nightSurchargePercent = Math.max(0, rule.nightSurchargePercent || 0);
+      const nightSurchargeAmount = isNightTariff
+        ? Math.round((subtotal * nightSurchargePercent) / 100)
+        : 0;
+
+      const totalPrice = subtotal + nightSurchargeAmount;
+      const commissionAmount = Math.round((totalPrice * rule.commissionPercent) / 100);
+      const providerEarnings = totalPrice - commissionAmount;
 
       return {
         baseFare: rule.baseFare,
@@ -732,7 +978,10 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         distanceCost,
         vehicleMultiplier: multiplier,
         subtotal,
-        totalPrice: subtotal,
+        isNightTariff,
+        nightSurchargePercent,
+        nightSurchargeAmount,
+        totalPrice,
         commissionAmount,
         providerEarnings,
         etaMin: estimateEtaMin(nearestDist),
@@ -752,14 +1001,27 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
       clientLocation,
       extraTransferKm = 0,
     }) => {
+      if (isClientSuspended) {
+        pushNotification(
+          'Cuenta suspendida',
+          'Tu cuenta fue suspendida por Administración. Comunícate con soporte para reactivar solicitudes.',
+          'alert'
+        );
+        return null;
+      }
+
       const quote = calculateQuote(serviceType, vehicleType, clientLocation, extraTransferKm);
-      const folioNum = 26043 + state.services.length;
-      const now = new Date().toISOString();
+      const nowDate = new Date();
+      const now = nowDate.toISOString();
+      const ym = `${String(nowDate.getFullYear()).slice(-2)}${String(
+        nowDate.getMonth() + 1
+      ).padStart(2, '0')}`;
+      const uniqueCode = `${Date.now().toString().slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
       const cp = state.clientProfile;
 
       const newReq: ServiceRequest = {
-        id: `srv-${Date.now()}`,
-        folio: `LBR-${folioNum}`,
+        id: `srv-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        folio: `LBR-${ym}-${uniqueCode}`,
         serviceType,
         status: 'pendiente',
         clientId: cp.id,
@@ -798,14 +1060,46 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
 
       return newReq;
     },
-    [calculateQuote, pushNotification, state.clientProfile, state.services.length, updateState]
+    [calculateQuote, isClientSuspended, pushNotification, state.clientProfile, updateState]
+  );
+
+  const cancelService = useCallback(
+    (serviceId: string, reason?: string) => {
+      const target = state.services.find((s) => s.id === serviceId);
+      if (!target || target.status === 'finalizado' || target.status === 'cancelado') return;
+
+      updateState((prev) => ({
+        ...prev,
+        services: prev.services.map((s) =>
+          s.id === serviceId
+            ? {
+                ...s,
+                status: 'cancelado',
+                estimatedEtaMin: 0,
+                incidentDescription: reason
+                  ? `${s.incidentDescription} [Cancelado: ${reason}]`
+                  : s.incidentDescription,
+                updatedAt: new Date().toISOString(),
+              }
+            : s
+        ),
+      }));
+
+      pushNotification(
+        `Solicitud cancelada · ${target.folio}`,
+        reason || 'La solicitud de asistencia vial ha sido cancelada.',
+        'alert',
+        serviceId
+      );
+    },
+    [pushNotification, state.services, updateState]
   );
 
   const acceptService = useCallback(
     (serviceId: string, providerId: string) => {
       const provider = state.users.find((u) => u.id === providerId);
       const service = state.services.find((s) => s.id === serviceId);
-      if (!provider || !service) return;
+      if (!provider || !service || !provider.active) return;
 
       const dist = calcDistanceKm(provider.location, service.clientLocation);
       const eta = estimateEtaMin(dist);
@@ -843,6 +1137,17 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
 
   const rejectService = useCallback(
     (serviceId: string, providerId: string) => {
+      const target = state.services.find((s) => s.id === serviceId);
+      if (!target) return;
+
+      const nextRejected = Array.from(new Set([...target.rejectedProviderIds, providerId]));
+      const onlineCompatible = state.users.filter(
+        (u) => u.role === target.serviceType && u.active && u.online
+      );
+      const allRejected =
+        onlineCompatible.length === 0 ||
+        onlineCompatible.every((u) => nextRejected.includes(u.id));
+
       updateState((prev) => ({
         ...prev,
         services: prev.services.map((s) =>
@@ -850,31 +1155,80 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
             ? {
                 ...s,
                 rejectedProviderIds: Array.from(new Set([...s.rejectedProviderIds, providerId])),
+                updatedAt: new Date().toISOString(),
               }
             : s
         ),
       }));
-      pushNotification(
-        'Solicitud rechazada',
-        'La alerta se redirigirá automáticamente a la siguiente unidad disponible.',
-        'info',
-        serviceId
-      );
+
+      if (allRejected) {
+        pushNotification(
+          `Sin unidades disponibles · ${target.folio}`,
+          'Todas las unidades en línea rechazaron esta solicitud. Requiere asignación manual en Administración.',
+          'alert',
+          serviceId
+        );
+      } else {
+        pushNotification(
+          'Solicitud rechazada',
+          'La alerta se redirigirá automáticamente a la siguiente unidad disponible.',
+          'info',
+          serviceId
+        );
+      }
     },
-    [pushNotification, updateState]
+    [pushNotification, state.services, state.users, updateState]
   );
 
   const manualAssignService = useCallback(
     (serviceId: string, providerId: string) => {
-      const provider = state.users.find((u) => u.id === providerId);
       const service = state.services.find((s) => s.id === serviceId);
-      if (!provider || !service) return;
+      if (!service) return;
+
+      // Support unassigning provider back to pendiente when empty string is selected
+      if (!providerId) {
+        updateState((prev) => ({
+          ...prev,
+          services: prev.services.map((s) =>
+            s.id === serviceId
+              ? {
+                  ...s,
+                  status: s.status === 'finalizado' || s.status === 'cancelado' ? s.status : 'pendiente',
+                  providerId: undefined,
+                  providerName: undefined,
+                  providerPhone: undefined,
+                  providerUnit: undefined,
+                  providerPlate: undefined,
+                  providerLocation: undefined,
+                  rejectedProviderIds: [],
+                  updatedAt: new Date().toISOString(),
+                }
+              : s
+          ),
+        }));
+        pushNotification(
+          `Unidad liberada · ${service.folio}`,
+          'El servicio volvió a estado pendiente y puede ser aceptado o reasignado.',
+          'info',
+          serviceId
+        );
+        return;
+      }
+
+      const provider = state.users.find((u) => u.id === providerId);
+      if (!provider) return;
 
       const dist = calcDistanceKm(provider.location, service.clientLocation);
       const eta = estimateEtaMin(dist);
 
       updateState((prev) => ({
         ...prev,
+        // Ensure manually assigned active provider is set online for GPS tracking
+        users: prev.users.map((u) =>
+          u.id === provider.id && u.active && !u.online
+            ? {...u, online: true, lastLocationUpdate: new Date().toISOString()}
+            : u
+        ),
         services: prev.services.map((s) =>
           s.id === serviceId
             ? {
@@ -886,6 +1240,7 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
                 providerUnit: provider.unitName || provider.vehicleModel || 'Unidad Libra',
                 providerPlate: provider.vehiclePlate || 'LBR-000',
                 providerLocation: {...provider.location},
+                rejectedProviderIds: [],
                 estimatedDistanceKm: dist,
                 estimatedEtaMin: eta,
                 updatedAt: new Date().toISOString(),
@@ -907,39 +1262,53 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
   const updateServiceStatus = useCallback(
     (serviceId: string, status: ServiceStatus) => {
       const target = state.services.find((s) => s.id === serviceId);
-      if (!target) return;
+      if (!target || target.status === status) return;
 
-      updateState((prev) => ({
-        ...prev,
-        services: prev.services.map((s) =>
-          s.id === serviceId
-            ? {
-                ...s,
-                status,
-                providerLocation:
-                  status === 'en_sitio' || status === 'finalizado'
-                    ? {...s.clientLocation}
-                    : s.providerLocation,
-                estimatedEtaMin: status === 'en_sitio' || status === 'finalizado' ? 0 : s.estimatedEtaMin,
-                updatedAt: new Date().toISOString(),
-                completedAt: status === 'finalizado' ? new Date().toISOString() : s.completedAt,
-              }
-            : s
-        ),
-        users:
-          status === 'finalizado' && target.providerId
+      updateState((prev) => {
+        const prevTarget = prev.services.find((s) => s.id === serviceId);
+        const shouldIncrementCompleted =
+          status === 'finalizado' &&
+          prevTarget != null &&
+          prevTarget.status !== 'finalizado' &&
+          Boolean(prevTarget.providerId);
+
+        return {
+          ...prev,
+          services: prev.services.map((s) =>
+            s.id === serviceId
+              ? {
+                  ...s,
+                  status,
+                  providerLocation:
+                    status === 'en_sitio' || status === 'finalizado'
+                      ? {...s.clientLocation}
+                      : s.providerLocation,
+                  estimatedEtaMin:
+                    status === 'en_sitio' || status === 'finalizado' || status === 'cancelado'
+                      ? 0
+                      : s.estimatedEtaMin,
+                  updatedAt: new Date().toISOString(),
+                  completedAt:
+                    status === 'finalizado'
+                      ? s.completedAt || new Date().toISOString()
+                      : s.completedAt,
+                }
+              : s
+          ),
+          users: shouldIncrementCompleted
             ? prev.users.map((u) =>
-                u.id === target.providerId
+                u.id === prevTarget.providerId
                   ? {...u, completedServices: u.completedServices + 1}
                   : u
               )
             : prev.users,
-      }));
+        };
+      });
 
       pushNotification(
         `Estatus actualizado · ${target.folio}`,
         `El servicio ahora se encuentra: ${STATUS_LABELS[status]}.`,
-        status === 'finalizado' ? 'success' : 'info',
+        status === 'finalizado' ? 'success' : status === 'cancelado' ? 'alert' : 'info',
         serviceId
       );
     },
@@ -1004,15 +1373,32 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     [pushNotification, updateState]
   );
 
-  const getProviderForRole = useCallback(
-    (role: ProviderType) => state.users.find((u) => u.role === role),
+  const getProvidersForRole = useCallback(
+    (role: ProviderType) => state.users.filter((u) => u.role === role),
     [state.users]
+  );
+
+  const selectProviderForRole = useCallback((role: ProviderType, providerId: string) => {
+    setSelectedProviderByRole((prev) => ({...prev, [role]: providerId}));
+  }, []);
+
+  const getProviderForRole = useCallback(
+    (role: ProviderType) => {
+      const matching = state.users.filter((u) => u.role === role);
+      const selectedId = selectedProviderByRole[role];
+      if (selectedId) {
+        const found = matching.find((u) => u.id === selectedId);
+        if (found) return found;
+      }
+      return matching[0];
+    },
+    [selectedProviderByRole, state.users]
   );
 
   const toggleProviderOnline = useCallback(
     (providerId: string) => {
       const target = state.users.find((u) => u.id === providerId);
-      if (!target) return;
+      if (!target || !target.active) return;
       const nextOnline = !target.online;
 
       updateState((prev) => ({
@@ -1070,7 +1456,7 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         (s) => s.providerId === providerId && s.status === 'en_camino'
       );
       const prov = state.users.find((u) => u.id === providerId);
-      if (!active || !prov) return;
+      if (!active || !prov || !prov.active) return;
 
       const nextLoc = stepTowards(prov.location, active.clientLocation, 0.22);
       updateProviderLocation(providerId, nextLoc);
@@ -1081,7 +1467,7 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
   const addUser: LibraContextValue['addUser'] = useCallback(
     (input) => {
       const newUser: UserRecord = {
-        id: `usr-${Date.now()}`,
+        id: `usr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         name: input.name.trim(),
         email: input.email.trim(),
         phone: input.phone.trim(),
@@ -1158,6 +1544,14 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
       if (!target) return;
       const nextActive = !target.active;
 
+      const activeAssignedService = !nextActive
+        ? state.services.find(
+            (s) =>
+              s.providerId === userId &&
+              (s.status === 'en_camino' || s.status === 'en_sitio' || s.status === 'en_atencion')
+          )
+        : undefined;
+
       updateState((prev) => ({
         ...prev,
         users: prev.users.map((u) =>
@@ -1165,13 +1559,22 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
         ),
       }));
 
-      pushNotification(
-        nextActive ? 'Cuenta activada' : 'Cuenta suspendida',
-        `${target.name} ha sido ${nextActive ? 'activado' : 'suspendido'}.`,
-        nextActive ? 'success' : 'info'
-      );
+      if (activeAssignedService) {
+        pushNotification(
+          'Proveedor suspendido con servicio activo',
+          `${target.name} tiene asignado ${activeAssignedService.folio}. Reasigna otra unidad desde Control de Servicios.`,
+          'alert',
+          activeAssignedService.id
+        );
+      } else {
+        pushNotification(
+          nextActive ? 'Cuenta activada' : 'Cuenta suspendida',
+          `${target.name} ha sido ${nextActive ? 'activado' : 'suspendido'}.`,
+          nextActive ? 'success' : 'info'
+        );
+      }
     },
-    [pushNotification, state.users, updateState]
+    [pushNotification, state.services, state.users, updateState]
   );
 
   const updateDocumentStatus = useCallback(
@@ -1243,20 +1646,27 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
       tariffs: state.tariffs,
       services: state.services,
       clientProfile: state.clientProfile,
+      isClientSuspended,
       notifications,
       soundEnabled,
       setSoundEnabled,
+      activeViewRole,
+      setActiveViewRole,
       dismissNotification,
       pushNotification,
       calculateQuote,
       createServiceRequest,
+      cancelService,
       acceptService,
       rejectService,
       manualAssignService,
       updateServiceStatus,
       addEvidence,
       saveDictamen,
+      getProvidersForRole,
       getProviderForRole,
+      selectedProviderByRole,
+      selectProviderForRole,
       toggleProviderOnline,
       updateProviderLocation,
       advanceProviderTowardsActiveService,
@@ -1268,19 +1678,25 @@ export const LibraProvider: React.FC<{children: React.ReactNode}> = ({children})
     }),
     [
       state,
+      isClientSuspended,
       notifications,
       soundEnabled,
+      activeViewRole,
       dismissNotification,
       pushNotification,
       calculateQuote,
       createServiceRequest,
+      cancelService,
       acceptService,
       rejectService,
       manualAssignService,
       updateServiceStatus,
       addEvidence,
       saveDictamen,
+      getProvidersForRole,
       getProviderForRole,
+      selectedProviderByRole,
+      selectProviderForRole,
       toggleProviderOnline,
       updateProviderLocation,
       advanceProviderTowardsActiveService,

@@ -222,3 +222,29 @@ VALUES
     '[{"id":"d-j1","name":"Cédula Profesional SEP","status":"validado","updatedAt":"2026-07-08"},{"id":"d-j2","name":"Constancia de Registro Penal Vial","status":"validado","updatedAt":"2026-07-08"},{"id":"d-j3","name":"Identificación oficial vigente","status":"pendiente","updatedAt":"2026-12-14"}]'::jsonb
   )
 ON CONFLICT (id) DO NOTHING;
+
+-- ============================================================================
+-- 8. Supabase Storage: Bucket para Evidencias Multimedia (Fotos, Videos, Audios)
+-- ============================================================================
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'libra-evidences',
+  'libra-evidences',
+  TRUE,
+  26214400,
+  ARRAY['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/webm', 'video/quicktime', 'audio/webm', 'audio/mpeg', 'audio/mp4', 'audio/ogg']
+)
+ON CONFLICT (id) DO UPDATE SET public = TRUE;
+
+DROP POLICY IF EXISTS "libra_evidences_public_read" ON storage.objects;
+CREATE POLICY "libra_evidences_public_read" ON storage.objects
+  FOR SELECT USING (bucket_id = 'libra-evidences');
+
+DROP POLICY IF EXISTS "libra_evidences_public_insert" ON storage.objects;
+CREATE POLICY "libra_evidences_public_insert" ON storage.objects
+  FOR INSERT WITH CHECK (bucket_id = 'libra-evidences');
+
+DROP POLICY IF EXISTS "libra_evidences_public_update" ON storage.objects;
+CREATE POLICY "libra_evidences_public_update" ON storage.objects
+  FOR UPDATE USING (bucket_id = 'libra-evidences');
+
